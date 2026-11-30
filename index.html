@@ -222,7 +222,7 @@ const ROUND = Number(new URLSearchParams(location.search).get("t")) || 120;
 // ---------- three ----------
 const canvas = $("gl");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, alpha:true, powerPreference:"high-performance" });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) ? 1.5 : 2));
 renderer.outputEncoding = THREE.sRGBEncoding;
 const scene = new THREE.Scene();
 scene.fog = new THREE.Fog(0x0d1430, 45, 120);
@@ -365,6 +365,7 @@ function loadAll() {
 
 // ---------- stanje igre ----------
 const cars = [];
+if (/[?&]dbg(&|$)/.test(location.search)) window.__cars = cars;
 let playerIdx = 0, state = "loading", tLeft = ROUND, clock = 0;
 const START = [[0, -5.5], [5.5, 0], [0, 5.5], [-5.5, 0]];
 
@@ -804,14 +805,14 @@ $("again").addEventListener("click", () => { if (ONLINE) hostStart(); else start
 $("change").addEventListener("click", () => { if (!ONLINE) return toMenu(); if (NET.host) hostToLobby(); else leaveRoom(); });
 
 // ---------- igra s ekipom (room capability) ----------
-let ONLINE = false, NET = null, myKo = {}, netDirtyKo = false, fxSeq = 0;
+let ONLINE = false, NET = null, myKo = {}, netDirtyKo = false, fxSeq = 0, pendingGame = false;
 let myChar = -1, soloIdx = 0, rid = "", game = { ph: "lobby" }, netPeers = [], netNew = false, sendT = 0, gameSendT = 0;
-const lastKo = new Map(), lastFx = new Map();
+const lastKo = new Map(), lastFx = new Map(), seenPres = new Map();
 let lobbyP = null;
 function getLobby() {
   if (lobbyP) return lobbyP;
   if (window.claude && typeof window.claude.use === "function") lobbyP = window.claude.use("room").catch(() => null);
-  else if (/[?&]mock/.test(location.search) && "BroadcastChannel" in window) lobbyP = Promise.resolve(mockLobby());
+  else if (/[?&]mock(&|$)/.test(location.search) && "BroadcastChannel" in window) lobbyP = Promise.resolve(mockLobby());
   else lobbyP = mqttLobby().catch(() => peerLobby()).catch(() => null);
   return lobbyP;
 }
@@ -862,14 +863,14 @@ function mqttJoin(client, name, host) {
       others.set(id, { peer: id, by: null, isMe: false, sameTab: false, kind: "viewer", guest: false, presence: m.p, updatedAt: Date.now(), seen: Date.now() });
       fire();
     };
-    const iv = setInterval(() => { if (left) return; send(); const n = Date.now(); let ch = false;
+    const iv = setInterval(() => { if (left) return; if (Date.now() - lastSend > 900) send(); const n = Date.now(); let ch = false;
       for (const [k, v] of others) if (n - v.seen > 4000) { others.delete(k); ch = true; } if (ch) fire(); }, 1000);
     const cleanup = () => { if (left) return; try { client.publish(base + me, JSON.stringify({ leave: 1 }), { qos: 0 }); } catch (_) {}
       left = true; clearInterval(iv); client.removeListener("message", onMsg); try { client.unsubscribe(base + "+"); } catch (_) {} };
     const room = {
       name,
       presence(patch) { pres = { ...pres }; for (const k in patch) { if (patch[k] === null) delete pres[k]; else pres[k] = patch[k]; }
-        if (Date.now() - lastSend > 45) send(); else if (!pend) pend = setTimeout(send, 46); return Promise.resolve(); },
+        if (Date.now() - lastSend > 90) send(); else if (!pend) pend = setTimeout(send, 91 - (Date.now() - lastSend)); return Promise.resolve(); },
       peers: snap, connected: () => client.connected,
       onPeers(h) { hs.push(h); setTimeout(() => h({ peers: snap(), joined: snap(), left: [], updated: [] }), 0); return () => {}; },
       leave() { cleanup(); return Promise.resolve(); },
@@ -1059,7 +1060,7 @@ function hostToLobby() {
 function startOnline() {
   myKo = {}; lastKo.clear(); netDirtyKo = true;
   resetCars(); assignCars(); tLeft = game.t || ROUND;
-  cars.forEach(c => { c.net = null; c.netInit = false; });
+  cars.forEach(c => { c.snaps = []; c.off = undefined; c.netInit = false; }); seenPres.clear(); scoreSig = "";
   NET.room.presence({ rid, ko: {}, fx: null }).catch(() => {});
   startRound(); tLeft = game.t || ROUND; recomputeScores();
 }
@@ -1068,23 +1069,51 @@ function netFx(kind, x, z, src) {
   fxSeq++; NET.room.presence({ fx: { n: fxSeq, k: kind, x: +x.toFixed(2), z: +z.toFixed(2), c: src } }).catch(() => {});
 }
 const enc = c => [+c.x.toFixed(2), +c.z.toFixed(2), +c.y.toFixed(2), +c.vx.toFixed(2), +c.vz.toFixed(2), +c.ang.toFixed(3),
-  (c.falling ? 1 : 0) | (c.tankT > 0 ? 2 : 0) | (c.turboT > 0 ? 4 : 0) | (c.dizzyT > 0 ? 8 : 0) | (c.boostT > 0 ? 16 : 0) | (c.inv > 0 ? 32 : 0)];
+  (c.falling ? 1 : 0) | (c.tankT > 0 ? 2 : 0) | (c.turboT > 0 ? 4 : 0) | (c.dizzyT > 0 ? 8 : 0) | (c.boostT > 0 ? 16 : 0) | (c.inv > 0 ? 32 : 0),
+  Math.round(performance.now())];
+// udaljeni autići: spremnik pristiglih stanja s vremenom pošiljatelja; prikaz kasni INTERP ms i glatko interpolira
+const INTERP = 170, SEND_DT = 0.1;   // javni posrednik reže >~10 poruka/s po klijentu
 function applyState(c, a) {
   if (!Array.isArray(a) || a.length < 7) return;
-  const n = a.map(Number); if (n.some(v => !isFinite(v))) return;
-  const wasFalling = c.falling;
-  c.net = { x: n[0], z: n[1], y: n[2], vx: n[3], vz: n[4], ang: n[5], f: n[6], t: performance.now() };
+  const n = a.map(Number); if (n.slice(0, 7).some(v => !isFinite(v))) return;
+  const now = performance.now(), ts = isFinite(n[7]) ? n[7] : now;
+  if (!c.snaps) c.snaps = [];
+  const last = c.snaps[c.snaps.length - 1];
+  if (last && ts <= last.ts) return;
+  if (last && ts - last.ts > 5000) c.snaps.length = 0;           // pošiljatelj je osvježio stranicu
+  const off = now - ts;
+  c.off = (c.off === undefined || off < c.off || !last) ? off : c.off + (off - c.off) * 0.02;
+  c.snaps.push({ ts, x: n[0], z: n[1], y: n[2], vx: n[3], vz: n[4], ang: n[5], f: n[6] });
+  if (c.snaps.length > 40) c.snaps.shift();
   if (!c.netInit) { c.x = n[0]; c.z = n[1]; c.ang = n[5]; c.netInit = true; }
-  c.falling = !!(n[6] & 1); if (c.falling && !wasFalling) c.tilt = 0;
-  c.tankT = n[6] & 2 ? 1 : 0; c.turboT = n[6] & 4 ? 1 : 0; c.dizzyT = n[6] & 8 ? 1 : 0; c.boostT = n[6] & 16 ? 1 : 0; c.inv = n[6] & 32 ? 1 : 0;
 }
+function drawRemote(c, now, dt) {
+  const S = c.snaps; if (!S || !S.length) return;
+  const rt = now - c.off - INTERP;
+  let i = S.length - 1; while (i > 0 && S[i].ts > rt) i--;
+  const A = S[i], B = S[i + 1];
+  let x, z, y, vx, vz, ang, f;
+  if (A.ts > rt) { ({ x, z, y, vx, vz, ang, f } = A); }
+  else if (B) { const q = (rt - A.ts) / (B.ts - A.ts);
+    x = A.x + (B.x - A.x) * q; z = A.z + (B.z - A.z) * q; y = A.y + (B.y - A.y) * q;
+    vx = A.vx + (B.vx - A.vx) * q; vz = A.vz + (B.vz - A.vz) * q; ang = A.ang + angDiff(A.ang, B.ang) * q; f = q < 0.5 ? A.f : B.f; }
+  else { const e = Math.min(0.25, (rt - A.ts) / 1000);
+    x = A.x + A.vx * e; z = A.z + A.vz * e; y = A.y; vx = A.vx; vz = A.vz; ang = A.ang; f = A.f; }
+  c.x = x; c.z = z; c.y = y; c.vx = vx; c.vz = vz; c.ang = ang;
+  const wasFalling = c.falling;
+  c.falling = !!(f & 1); if (c.falling && !wasFalling) c.tilt = 0; if (c.falling) c.tilt += dt * 2.2;
+  c.tankT = f & 2 ? 1 : 0; c.turboT = f & 4 ? 1 : 0; c.dizzyT = f & 8 ? 1 : 0; c.boostT = f & 16 ? 1 : 0; c.inv = f & 32 ? 1 : 0;
+}
+let scoreSig = "";
 function recomputeScores() {
   const add = (ko, sc) => { if (!ko || typeof ko !== "object") return;
     for (const key in ko) { const m = /^k([0-3])_([0-3s])$/.exec(key); const v = Number(ko[key]); if (!m || !isFinite(v)) continue;
       if (m[2] === "s") sc[+m[1]] -= v; else sc[+m[2]] += v; } };
   const sc = [0, 0, 0, 0]; add(myKo, sc);
   remotes().forEach(p => { if (p.presence && p.presence.rid === rid) add(p.presence.ko, sc); });
-  cars.forEach((c, k) => { c.score = sc[k]; }); renderScores();
+  cars.forEach((c, k) => { c.score = sc[k]; });
+  const sig = sc.join(",") + "|" + cars.map(c => c.hidden ? 1 : 0).join("") + playerIdx;
+  if (sig !== scoreSig) { scoreSig = sig; renderScores(); }
 }
 function koToasts(p) {
   const ko = p.presence.ko; if (!ko || p.presence.rid !== rid) return;
@@ -1119,6 +1148,8 @@ function netFrame(dt) {
     if (state === "play" || state === "end") {
       if (state === "play") assignCars();
       remotes().forEach(p => {
+        if (seenPres.get(p.peer) === p.presence) return;   // ništa novo od ovog igrača
+        seenPres.set(p.peer, p.presence);
         const pr = p.presence || {};
         const k = pr.ch;
         if (Number.isInteger(k) && cars[k] && cars[k].remote && pr.car && pr.rid === rid) applyState(cars[k], pr.car);
@@ -1139,28 +1170,24 @@ function netFrame(dt) {
     }
   }
   if (state !== "play") return;
-  // udaljeni autići: predviđanje + glatko približavanje
+  // udaljeni autići: glatka interpolacija između pristiglih stanja
   const now = performance.now();
-  cars.forEach(c => {
-    if (!c.remote || c.hidden || !c.net) return;
-    const age = Math.min(0.2, (now - c.net.t) / 1000), tx = c.net.x + c.net.vx * age, tz = c.net.z + c.net.vz * age, k = Math.min(1, dt * 12);
-    c.x += (tx - c.x) * k; c.z += (tz - c.z) * k; c.y = c.net.y; c.vx = c.net.vx; c.vz = c.net.vz;
-    c.ang += angDiff(c.ang, c.net.ang) * k; if (c.falling) c.tilt += dt * 2.2;
-  });
+  cars.forEach(c => { if (c.remote && !c.hidden) drawRemote(c, now, dt); });
   // slanje vlastitog stanja ~20 puta u sekundi
   sendT -= dt;
   if (sendT <= 0) {
-    sendT = 0.05;
+    sendT = SEND_DT;
     const patch = {};
     const me = cars[playerIdx]; if (me) patch.car = enc(me);
     if (NET.host) patch.bots = cars.map(c => (!c.remote && !c.hidden && c.i !== playerIdx) ? enc(c) : null);
     if (netDirtyKo) { patch.ko = { ...myKo }; patch.rid = rid; netDirtyKo = false; }
+    if (pendingGame) { patch.game = game; pendingGame = false; }
     NET.room.presence(patch).catch(() => {});
   }
   if (NET.host) {
     gameSendT -= dt;
     if (tLeft <= 0) { game = { ...game, ph: "end", t: 0 }; NET.room.presence({ game }).catch(() => {}); endRound(); }
-    else if (gameSendT <= 0) { gameSendT = 0.5; game = { ...game, t: +tLeft.toFixed(1) }; NET.room.presence({ game }).catch(() => {}); }
+    else if (gameSendT <= 0) { gameSendT = 0.5; game = { ...game, t: +tLeft.toFixed(1) }; pendingGame = true; }
   }
 }
 $("toonline").addEventListener("click", openOnline);

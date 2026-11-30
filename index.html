@@ -812,10 +812,83 @@ function getLobby() {
   if (lobbyP) return lobbyP;
   if (window.claude && typeof window.claude.use === "function") lobbyP = window.claude.use("room").catch(() => null);
   else if (/[?&]mock/.test(location.search) && "BroadcastChannel" in window) lobbyP = Promise.resolve(mockLobby());
-  else lobbyP = peerLobby().catch(() => null);
+  else lobbyP = mqttLobby().catch(() => peerLobby()).catch(() => null);
   return lobbyP;
 }
-// izvan Claudea: izravna veza mobitela (WebRTC preko PeerJS-a), domaćin prosljeđuje stanje svima
+// izvan Claudea: poruke preko javnog MQTT posrednika (WebSocket, radi i na mobilnoj mreži)
+const BROKERS = ["wss://broker.emqx.io:8084/mqtt", "wss://broker.hivemq.com:8884/mqtt", "wss://test.mosquitto.org:8081/mqtt"];
+async function mqttLobby() {
+  if (!window.mqtt) await loadScript("https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js");
+  if (!window.mqtt) throw new Error("mqtt");
+  // svi moraju biti na ISTOM posredniku: prednost ima prvi na popisu koji se spoji
+  const client = await new Promise((resolve, reject) => {
+    const ok = new Array(BROKERS.length).fill(null); let dead = 0, done = false;
+    const all = BROKERS.map((url, i) => {
+      const c = window.mqtt.connect(url, { clientId: "k" + Math.random().toString(36).slice(2, 12), clean: true, keepalive: 20,
+        reconnectPeriod: 0, connectTimeout: 8000 });
+      c.on("connect", () => { ok[i] = c; pick(false); });
+      c.on("error", () => {});
+      c.on("close", () => { if (!ok[i] && !c.__dead) { c.__dead = true; dead++; pick(false); } });
+      return c;
+    });
+    function pick(force) {
+      if (done) return;
+      for (let i = 0; i < all.length; i++) {
+        if (ok[i]) { done = true; all.forEach(o => { if (o !== ok[i]) o.end(true); }); ok[i].options.reconnectPeriod = 2000; resolve(ok[i]); return; }
+        if (!all[i].__dead && !force) return;   // čekaj bolji posrednik
+      }
+      if (dead === all.length) { done = true; reject(new Error("broker")); }
+    }
+    setTimeout(() => pick(true), 9000);
+    setTimeout(() => { if (!done) { done = true; all.forEach(o => o.end(true)); reject(new Error("timeout")); } }, 14000);
+  });
+  return { join: (name, host) => mqttJoin(client, name, host) };
+}
+function mqttJoin(client, name, host) {
+  return new Promise((resolve, reject) => {
+    const base = "kartelosz/v1/" + name + "/", me = Math.random().toString(36).slice(2, 12);
+    const others = new Map(), hs = []; let pres = {}, lastSend = 0, pend = 0, left = false;
+    const self = () => ({ peer: me, by: null, isMe: true, sameTab: true, kind: "viewer", guest: false, presence: pres, updatedAt: Date.now() });
+    const snap = () => [self(), ...others.values()];
+    const fire = () => { const p = snap(); hs.forEach(h => h({ peers: p, joined: [], left: [], updated: [] })); };
+    const send = () => { pend = 0; lastSend = Date.now(); if (!left && client.connected) client.publish(base + me, JSON.stringify({ p: pres }), { qos: 0 }); };
+    const onMsg = (topic, payload) => {
+      if (topic.indexOf(base) !== 0) return;
+      const id = topic.slice(base.length); if (id === me || !/^[a-z0-9]{1,16}$/.test(id)) return;
+      let m; try { m = JSON.parse(payload.toString()); } catch (_) { return; }
+      if (!m || typeof m !== "object") return;
+      if (m.leave) { if (others.delete(id)) fire(); return; }
+      if (!m.p || typeof m.p !== "object" || Array.isArray(m.p)) return;
+      others.set(id, { peer: id, by: null, isMe: false, sameTab: false, kind: "viewer", guest: false, presence: m.p, updatedAt: Date.now(), seen: Date.now() });
+      fire();
+    };
+    const iv = setInterval(() => { if (left) return; send(); const n = Date.now(); let ch = false;
+      for (const [k, v] of others) if (n - v.seen > 4000) { others.delete(k); ch = true; } if (ch) fire(); }, 1000);
+    const cleanup = () => { if (left) return; try { client.publish(base + me, JSON.stringify({ leave: 1 }), { qos: 0 }); } catch (_) {}
+      left = true; clearInterval(iv); client.removeListener("message", onMsg); try { client.unsubscribe(base + "+"); } catch (_) {} };
+    const room = {
+      name,
+      presence(patch) { pres = { ...pres }; for (const k in patch) { if (patch[k] === null) delete pres[k]; else pres[k] = patch[k]; }
+        if (Date.now() - lastSend > 45) send(); else if (!pend) pend = setTimeout(send, 46); return Promise.resolve(); },
+      peers: snap, connected: () => client.connected,
+      onPeers(h) { hs.push(h); setTimeout(() => h({ peers: snap(), joined: snap(), left: [], updated: [] }), 0); return () => {}; },
+      leave() { cleanup(); return Promise.resolve(); },
+    };
+    client.on("message", onMsg);
+    client.subscribe(base + "+", { qos: 0 }, err => {
+      if (err) { cleanup(); reject({ code: "upstream_error" }); return; }
+      if (host) pres = { host: 1 };
+      send();
+      setTimeout(() => {
+        const hostHere = [...others.values()].some(p => p.presence && p.presence.host === 1);
+        if (host && hostHere) { cleanup(); reject({ code: "taken" }); }
+        else if (!host && !hostHere) { cleanup(); reject({ code: "not_found" }); }
+        else resolve(room);
+      }, host ? 1500 : 3500);
+    });
+  });
+}
+// rezerva: izravna veza mobitela (WebRTC preko PeerJS-a), domaćin prosljeđuje stanje svima
 function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("script")); document.head.appendChild(s); }); }
 async function peerLobby() {
   if (!window.Peer) await loadScript("https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js");
@@ -913,11 +986,12 @@ async function enterRoom(code, host) {
   onMsg("Ulazim u sobu…");
   let room;
   for (let tries = 0; ; tries++) {
-    try { room = await lobby.join("kartelosz-" + code, host); break; }
+    try { room = await Promise.race([lobby.join("kartelosz-" + code, host), new Promise((_, rej) => setTimeout(() => rej({ code: "timeout" }), 15000))]); break; }
     catch (e) {
       const c = e && e.code;
       if (host && c === "taken" && tries < 3) { code = newCode(); continue; }
       onMsg(c === "not_found" ? "Nema sobe s tom šifrom. Provjeri šifru i je li domaćin još u sobi."
+        : c === "timeout" ? "Spajanje traje predugo. Provjeri internet i pokušaj ponovno."
         : "Spajanje nije uspjelo (" + (c || "greška") + "). Provjeri internet i pokušaj ponovno.");
       return;
     }

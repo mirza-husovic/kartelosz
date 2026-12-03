@@ -1252,3 +1252,39 @@ loadAll().then(() => { buildCars(); buildPicks(); buildLevels(); toMenu();
   .catch(err => { $("loadtxt").textContent = "Modeli se nisu učitali. Osvježi stranicu. (" + (err && err.message || err) + ")"; console.error(err); });
 })();
 </script>
+<!--GSW-->
+<div id="gsw" data-pos="tr"><button id="gswBtn" type="button" aria-label="Druge igre">🎮</button>
+<div id="gswMenu" hidden>
+<a href="https://mirza-husovic.github.io/odbojka/" data-g="/odbojka/">🏐 Odbojka</a>
+<a href="https://mirza-husovic.github.io/kartelosz/" data-g="/kartelosz/">🚗 Kartelosz Arena</a>
+<a href="https://mirza-husovic.github.io/kartelosz/rally/" data-g="/kartelosz/rally/">🏁 Kartelosz Rally</a>
+</div></div>
+<style>
+#gsw{position:fixed;z-index:9999;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#gsw[data-pos="tr"]{top:calc(env(safe-area-inset-top,0px) + 10px);right:max(10px,env(safe-area-inset-right,0px))}
+#gsw[data-pos="tc"]{top:calc(env(safe-area-inset-top,0px) + 6px);left:50%;transform:translateX(-50%)}
+#gswBtn{width:40px;height:40px;border-radius:50%;border:0;background:rgba(255,255,255,.6);font-size:20px;line-height:40px;padding:0;cursor:pointer;
+  box-shadow:0 2px 6px rgba(0,0,0,.25);touch-action:manipulation}
+#gswMenu{position:absolute;top:46px;right:0;display:flex;flex-direction:column;gap:6px;background:rgba(20,30,60,.92);padding:10px;border-radius:14px;
+  box-shadow:0 6px 20px rgba(0,0,0,.4);min-width:200px}
+#gsw[data-pos="tc"] #gswMenu{right:auto;left:50%;transform:translateX(-50%)}
+#gswMenu[hidden]{display:none}
+#gswMenu a{display:block;padding:10px 14px;border-radius:10px;background:rgba(255,255,255,.12);color:#fff;text-decoration:none;font-weight:700;font-size:16px;white-space:nowrap}
+#gswMenu a.cur{background:#ffd84a;color:#2a1a00}
+</style>
+<script>
+(function(){
+  var box=document.getElementById('gsw'),btn=document.getElementById('gswBtn'),menu=document.getElementById('gswMenu');
+  var path=location.pathname.replace(/index\.html$/,'');
+  [].forEach.call(menu.querySelectorAll('a'),function(a){
+    if(path.slice(-a.dataset.g.length)===a.dataset.g && !(a.dataset.g==='/kartelosz/' && /rally\/$/.test(path))) a.className='cur';
+    function go(e){e.preventDefault();e.stopPropagation(); if(a.className!=='cur') location.href=a.href; else menu.hidden=true;}
+    a.addEventListener('click',go); a.addEventListener('touchend',go);
+  });
+  function tog(e){e.preventDefault();e.stopPropagation();menu.hidden=!menu.hidden;}
+  btn.addEventListener('click',tog); btn.addEventListener('touchend',tog);
+  ['touchstart','pointerdown','mousedown'].forEach(function(t){box.addEventListener(t,function(e){e.stopPropagation();},{passive:true});});
+  document.addEventListener('pointerdown',function(e){ if(!box.contains(e.target)) menu.hidden=true; },true);
+})();
+</script>
+<!--/GSW-->
